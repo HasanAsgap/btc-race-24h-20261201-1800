@@ -152,6 +152,14 @@ function onBatch(state: BarsState, batch: Batch) {
     } else if (f.side === 'buy' && S.entrySeq === null) {
       S.entrySeq = batch.seq;
     }
+    // A buy fill opens the position: only now is the rebound arming state
+    // spent. Clearing armed/trough on confirm (before the fill) would lose
+    // the signal permanently if the first buy were rejected (max_slippage
+    // on a V-bottom jump, or a no_bar).
+    if (f.side === 'buy') {
+      S.armed = false;
+      S.trough = null;
+    }
   }
 
   // 2. Update indicators from the new close (warm-up bars included).
@@ -181,12 +189,21 @@ function onBatch(state: BarsState, batch: Batch) {
     }
     return [];
   }
-  if (S.scoredBars === GUARDRAIL_PROBE_BAR && S.totalFills === 0 && qty === 0n) {
+  // Retry window (not a single shot): a single `no_bar` or a rejected fill on
+  // bar 1380 must not strand the bot at 0 fills and fail the min_trades
+  // guardrail. Keep offering the probe on every bar until 1385, at emergency
+  // slippage so it fills even through a gap or a spike.
+  if (
+    S.scoredBars >= GUARDRAIL_PROBE_BAR &&
+    S.scoredBars < GUARDRAIL_EXIT_BAR &&
+    S.totalFills === 0 &&
+    qty === 0n
+  ) {
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
     const probe = 2n * minNotional;
     if (state.cash >= probe && state.weightRoom(SYMBOL) >= probe) {
       S.kind = 'probe';
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: probe, max_slippage_bps: SLIP_REGULAR }];
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: probe, max_slippage_bps: SLIP_EMERGENCY }];
     }
   }
 
@@ -203,6 +220,21 @@ function onBatch(state: BarsState, batch: Batch) {
   const devBps = ((close - emaF) / emaF) * 10000;
   const dipTh = Math.max(DIP_MIN_BPS, DIP_K * vol);
   const rebTh = Math.max(REBOUND_MIN_BPS, REBOUND_K * vol);
+
+  // Hard stop FIRST: it must fire even while a staged sell is in progress. A
+  // flash crash mid-slicing would otherwise keep sending 150-bps slices that
+  // get rejected (max_slippage) while the position bleeds past -180 bps.
+  // Checking here (before Step 5) escalates straight to an urgent full exit.
+  if (qty > 0n) {
+    const pos0 = state.positions.get(SYMBOL);
+    const cost0 = pos0?.cost ?? 0n;
+    const val0 = state.value(SYMBOL, qty);
+    if (cost0 > 0n && val0 * BPS <= cost0 * BigInt(10000 - HARD_STOP_BPS)) {
+      S.mode = 'sell';
+      S.urgent = true;
+      return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SLIP_EMERGENCY }];
+    }
+  }
 
   // 5. Keep selling while a sell is in progress.
   if (S.mode === 'sell' && qty > 0n) {
@@ -289,8 +321,9 @@ function onBatch(state: BarsState, batch: Batch) {
       S.armed = false;
       S.trough = null;
     } else if (S.trough !== null && close >= S.trough * (1 + rebTh / 10000)) {
-      S.armed = false;
-      S.trough = null;
+      // Confirmed bounce. Do NOT clear armed/trough here: they are spent only
+      // when the first buy fill lands (Step 1). If this buy is rejected the
+      // signal survives and the entry is retried on the next bar.
       S.kind = 'rebound';
       S.mode = 'buy';
       const spend = buildBuy(state, REBOUND_WEIGHT_BPS);

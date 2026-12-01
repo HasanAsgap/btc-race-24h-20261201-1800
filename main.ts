@@ -17,10 +17,12 @@
 // ~13-18 bps impact of a single $1,000 bar. Hard stop -180 bps on cost, checked
 // before the staged-sell continuation so a flash crash escalates straight to an
 // urgent full exit. 10-bar cooldown after selling to flat. Activity guardrail:
-// if zero fills by scored bar 1380, buy a $2 probe (retried until seq 1435) and
-// sell it 5 bars after its fill. No new entries from scored bar 1433, and any
-// open position is sliced out from scored bar 1434 so the harness _flatten_
-// at bar 1439 does not dump it in one go.
+// if zero fills by scored bar 1380, buy a $2 probe (retried until seq 1439) and
+// sell it 5 bars after its fill. No new entries from elapsed bar 1433, and any
+// open position is sliced out from elapsed bar 1434 so the harness _flatten_
+// at bar 1439 does not dump it in one go; no orders are placed on the last bar.
+// End-of-window thresholds use elapsed bars (seq minus warm-up), not scored
+// bars, so no_bar gaps cannot bypass them.
 //
 // Money is BigInt throughout; IEEE-754 floats are used only for the EMA/EWMA
 // recursions. No wall clock, no environment, no randomness, no files outside /bot.
@@ -50,11 +52,12 @@ const SLICE_CAP_BPS = 3;
 const SLIP_REGULAR = 150;
 const SLIP_EMERGENCY = 300;
 const GUARDRAIL_PROBE_BAR = 1380;
-const PROBE_RETRY_SEQ_END = 1435;
-const PROBE_EXIT_SCORED_BAR = 1436;
+const PROBE_RETRY_SEQ_END = 1439;
+const PROBE_EXIT_ELAPSED = 1436;
 const PROBE_HOLD_BARS = 5;
-const NO_NEW_ENTRY_SCORED_BAR = 1433;
-const UNWIND_SCORED_BAR = 1434;
+const NO_NEW_ENTRY_ELAPSED = 1433;
+const UNWIND_ELAPSED = 1434;
+const LAST_BAR_ELAPSED = 1439;
 
 type Kind = '' | 'trend' | 'rebound' | 'probe';
 type Mode = '' | 'buy' | 'sell';
@@ -190,19 +193,26 @@ function onBatch(state: BarsState, batch: Batch) {
   // 3. Warm-up gate, then the minimum-activity guardrail.
   if (state.warmingUp) return [];
   S.scoredBars++;
+  // Elapsed bars since trading started (seq minus warm-up). All end-of-window
+  // thresholds use elapsed, NOT scoredBars: scoredBars stalls on no_bar gaps,
+  // so a handful of early gaps would bypass the unwind entirely.
+  const elapsed = state.seq - state.warmupBars;
+  // Last bar: the harness flattens any open position here, so never place an
+  // order on it (it would only be rejected as after_end).
+  if (elapsed >= LAST_BAR_ELAPSED) return [];
   const qty = state.positions.get(SYMBOL)?.qty ?? 0n;
   if (S.kind === 'probe' && qty > 0n) {
-    // Sell the probe 5 bars after its fill landed, or at scored bar 1436 at
+    // Sell the probe 5 bars after its fill landed, or at elapsed bar 1436 at
     // the latest (so a late retry still exits before the window unwinds).
     const holdDone = S.entrySeq !== null && state.seq >= S.entrySeq + PROBE_HOLD_BARS;
-    if (holdDone || S.scoredBars >= PROBE_EXIT_SCORED_BAR) {
+    if (holdDone || elapsed >= PROBE_EXIT_ELAPSED) {
       return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SLIP_EMERGENCY }];
     }
     return [];
   }
   // Retry window (not a single shot): a single `no_bar` or a rejected fill on
   // bar 1380 must not strand the bot at 0 fills and fail the min_trades
-  // guardrail. Keep offering the probe until seq 1435, at emergency
+  // guardrail. Keep offering the probe until seq 1439, at emergency
   // slippage so it fills even through a gap or a spike. A 5-bar window is
   // too narrow: interleaved no_bars advance scoredBars while the fills keep
   // failing, so the window can exhaust with 50 bars still to run.
@@ -249,13 +259,14 @@ function onBatch(state: BarsState, batch: Batch) {
     }
   }
 
-  // End-of-window unwind: from scored bar 1434, slice out any open position
+  // End-of-window unwind: from elapsed bar 1434, slice out any open position
   // over the last bars instead of letting the harness _flatten_ it in one go
   // at bar 1439 (~11 bps of impact on a full $1,000 position, ~$0.83 lost
   // per window on average). Slicing reuses the staged-sell path below.
-  if (qty > 0n && S.scoredBars >= UNWIND_SCORED_BAR) {
+  // Never downgrade an urgent exit: if a hard stop is already retrying,
+  // leave S.urgent alone so Step 5 keeps sending the full emergency sell.
+  if (qty > 0n && elapsed >= UNWIND_ELAPSED && !S.urgent) {
     S.mode = 'sell';
-    S.urgent = false;
   }
 
   // 5. Keep selling while a sell is in progress.
@@ -312,7 +323,7 @@ function onBatch(state: BarsState, batch: Batch) {
   S.kind = '';
   // No new entries in the last bars: a position opened here would be
   // flattened at bar 1439 before it can earn anything.
-  if (S.scoredBars >= NO_NEW_ENTRY_SCORED_BAR) return [];
+  if (elapsed >= NO_NEW_ENTRY_ELAPSED) return [];
   if (state.seq - S.lastSellSeq < COOLDOWN_BARS) {
     S.armed = false;
     S.trough = null;

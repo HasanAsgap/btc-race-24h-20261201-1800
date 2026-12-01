@@ -25,7 +25,7 @@ Deterministic Node 22 TypeScript trading bot for Coinbase Wrapped BTC (`CBBTC` /
 
 The same parameter set is positive on every historical window tested (bull, chop, V-reversal, and crash), with zero rejected orders and byte-identical deterministic replays.
 
-**Honest note on overlap:** the six historical kits overlap heavily — the 0200, 1000 and 1800 editions share 8–16 hours each (the 1800 entry at bar 192 is the exact same timestamp and price, `2026-11-30T21:13Z @ $58,776`, as bar 1152 in the 0200 edition). The truly non-overlapping data is only ~3.9 days (~10 independent round-trips), and the parameters were **not** re-tuned to the 1800 window. The dev window itself is a single Trend Rider round-trip (entered bar 192 @ $58,776, peaked bar 1029 @ $61,401, exited bar 1178 @ $60,651; 0 rebound trades, 0 hard stops) — H1/H2 are not two separate trades.
+**Honest note on overlap:** the six historical kits overlap heavily — the 0200, 1000 and 1800 editions share 8–16 hours each (the 1800 entry at bar 192 is the exact same timestamp and price, `2026-11-30T21:13Z @ $58,776`, as bar 1152 in the 0200 edition). The truly non-overlapping data is only ~3.9 days (6 unique round-trips after timestamp deduplication), and the parameters were **not** re-tuned to the 1800 window. The dev window itself is a single Trend Rider round-trip (entered bar 192 @ $58,776, peaked bar 1029 @ $61,401, exited bar 1178 @ $60,651; 0 rebound trades, 0 hard stops) — H1/H2 are not two separate trades.
 
 ## Run it
 

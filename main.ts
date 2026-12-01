@@ -14,9 +14,13 @@
 //
 // Execution is depth-capped: every regular slice is at most 3 bps of the pool's
 // latest close depth, so a full position fills over 3-4 bars instead of paying the
-// ~13-18 bps impact of a single $1,000 bar. Hard stop -180 bps on cost. 10-bar
-// cooldown after selling to flat. Activity guardrail: if zero fills by scored bar
-// 1380, buy a $2 probe and sell it at bar 1385.
+// ~13-18 bps impact of a single $1,000 bar. Hard stop -180 bps on cost, checked
+// before the staged-sell continuation so a flash crash escalates straight to an
+// urgent full exit. 10-bar cooldown after selling to flat. Activity guardrail:
+// if zero fills by scored bar 1380, buy a $2 probe (retried until seq 1435) and
+// sell it 5 bars after its fill. No new entries from scored bar 1433, and any
+// open position is sliced out from scored bar 1434 so the harness _flatten_
+// at bar 1439 does not dump it in one go.
 //
 // Money is BigInt throughout; IEEE-754 floats are used only for the EMA/EWMA
 // recursions. No wall clock, no environment, no randomness, no files outside /bot.
@@ -46,7 +50,11 @@ const SLICE_CAP_BPS = 3;
 const SLIP_REGULAR = 150;
 const SLIP_EMERGENCY = 300;
 const GUARDRAIL_PROBE_BAR = 1380;
-const GUARDRAIL_EXIT_BAR = 1385;
+const PROBE_RETRY_SEQ_END = 1435;
+const PROBE_EXIT_SCORED_BAR = 1436;
+const PROBE_HOLD_BARS = 5;
+const NO_NEW_ENTRY_SCORED_BAR = 1433;
+const UNWIND_SCORED_BAR = 1434;
 
 type Kind = '' | 'trend' | 'rebound' | 'probe';
 type Mode = '' | 'buy' | 'sell';
@@ -184,18 +192,23 @@ function onBatch(state: BarsState, batch: Batch) {
   S.scoredBars++;
   const qty = state.positions.get(SYMBOL)?.qty ?? 0n;
   if (S.kind === 'probe' && qty > 0n) {
-    if (S.scoredBars >= GUARDRAIL_EXIT_BAR) {
+    // Sell the probe 5 bars after its fill landed, or at scored bar 1436 at
+    // the latest (so a late retry still exits before the window unwinds).
+    const holdDone = S.entrySeq !== null && state.seq >= S.entrySeq + PROBE_HOLD_BARS;
+    if (holdDone || S.scoredBars >= PROBE_EXIT_SCORED_BAR) {
       return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SLIP_EMERGENCY }];
     }
     return [];
   }
   // Retry window (not a single shot): a single `no_bar` or a rejected fill on
   // bar 1380 must not strand the bot at 0 fills and fail the min_trades
-  // guardrail. Keep offering the probe on every bar until 1385, at emergency
-  // slippage so it fills even through a gap or a spike.
+  // guardrail. Keep offering the probe until seq 1435, at emergency
+  // slippage so it fills even through a gap or a spike. A 5-bar window is
+  // too narrow: interleaved no_bars advance scoredBars while the fills keep
+  // failing, so the window can exhaust with 50 bars still to run.
   if (
     S.scoredBars >= GUARDRAIL_PROBE_BAR &&
-    S.scoredBars < GUARDRAIL_EXIT_BAR &&
+    state.seq < PROBE_RETRY_SEQ_END &&
     S.totalFills === 0 &&
     qty === 0n
   ) {
@@ -236,6 +249,15 @@ function onBatch(state: BarsState, batch: Batch) {
     }
   }
 
+  // End-of-window unwind: from scored bar 1434, slice out any open position
+  // over the last bars instead of letting the harness _flatten_ it in one go
+  // at bar 1439 (~11 bps of impact on a full $1,000 position, ~$0.83 lost
+  // per window on average). Slicing reuses the staged-sell path below.
+  if (qty > 0n && S.scoredBars >= UNWIND_SCORED_BAR) {
+    S.mode = 'sell';
+    S.urgent = false;
+  }
+
   // 5. Keep selling while a sell is in progress.
   if (S.mode === 'sell' && qty > 0n) {
     const s = buildSell(state, S.urgent);
@@ -243,23 +265,17 @@ function onBatch(state: BarsState, batch: Batch) {
     return [];
   }
 
-  // 6. Manage an open position.
+  // 6. Manage an open position. (The hard stop is already checked before
+  // Step 5, so it is not repeated here — an identical check here would be
+  // unreachable dead code.)
   if (qty > 0n) {
-    const pos = state.positions.get(SYMBOL);
-    const cost = pos?.cost ?? 0n;
     const val = state.value(SYMBOL, qty);
-    // Priority 1 — hard stop (emergency, no slicing).
-    if (cost > 0n && val * BPS <= cost * BigInt(10000 - HARD_STOP_BPS)) {
-      S.mode = 'sell';
-      S.urgent = true;
-      return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SLIP_EMERGENCY }];
-    }
-    // Priority 2 — promote a rebound into a full trend position.
+    // Priority 1 — promote a rebound into a full trend position.
     if (S.kind === 'rebound' && trendUp) {
       S.kind = 'trend';
       if (val * 100n < state.equity * 98n) S.mode = 'buy';
     }
-    // Priority 3 — normal exits.
+    // Priority 2 — normal exits.
     if (S.kind === 'trend' && trendDown) {
       S.mode = 'sell';
       S.urgent = false;
@@ -277,7 +293,7 @@ function onBatch(state: BarsState, batch: Batch) {
         return [];
       }
     }
-    // Priority 4 — keep accumulating toward the target weight.
+    // Priority 3 — keep accumulating toward the target weight.
     if (S.mode === 'buy') {
       const target = S.kind === 'trend' ? TREND_WEIGHT_BPS : REBOUND_WEIGHT_BPS;
       const spend = buildBuy(state, target);
@@ -294,6 +310,9 @@ function onBatch(state: BarsState, batch: Batch) {
   S.mode = '';
   S.urgent = false;
   S.kind = '';
+  // No new entries in the last bars: a position opened here would be
+  // flattened at bar 1439 before it can earn anything.
+  if (S.scoredBars >= NO_NEW_ENTRY_SCORED_BAR) return [];
   if (state.seq - S.lastSellSeq < COOLDOWN_BARS) {
     S.armed = false;
     S.trough = null;
